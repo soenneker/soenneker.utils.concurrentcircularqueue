@@ -145,19 +145,9 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
     private bool TryDequeueInternal(out T result)
     {
         if (_locking)
-        {
-            Queue<T> queue = _lockedQueue!;
-            if (queue.Count == 0)
-            {
-                result = default!;
-                return false;
-            }
+            return _lockedQueue!.TryDequeue(out result!);
 
-            result = queue.Dequeue();
-            return true;
-        }
-
-        bool dequeueResult = _concurrentQueue!.TryDequeue(out result);
+        bool dequeueResult = _concurrentQueue!.TryDequeue(out result!);
 
         if (dequeueResult)
             _count.Decrement();
