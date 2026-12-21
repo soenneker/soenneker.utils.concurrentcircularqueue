@@ -8,6 +8,53 @@ namespace Soenneker.Utils.ConcurrentCircularQueue.Tests;
 public class ConcurrentCircularQueueTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Single_slot_overwrites_previous_value(bool locking)
+    {
+        var queue = new ConcurrentCircularQueue<string?>(1, locking);
+        await queue.Enqueue("first");
+        await queue.Enqueue(null);
+
+        (await queue.Contains("first")).Should().BeFalse();
+        (await queue.Contains(null)).Should().BeTrue();
+        (await queue.Count()).Should().Be(1);
+        (await queue.TryDequeue()).Should().Be((true, (string?)null));
+        (await queue.Count()).Should().Be(0);
+    }
+
+    [Test]
+    public async Task Locked_queue_keeps_every_item_under_contention()
+    {
+        const int workers = 8;
+        const int batchSize = 256;
+        var queue = new ConcurrentCircularQueue<int>(workers * batchSize, locking: true);
+        var tasks = new Task[workers];
+        for (int i = 0; i < workers; i++)
+        {
+            int start = i * batchSize;
+            tasks[i] = Task.Run(async () =>
+            {
+                for (int j = 0; j < batchSize; j++)
+                    await queue.Enqueue(start + j);
+            });
+        }
+
+        await Task.WhenAll(tasks);
+        (await queue.Count()).Should().Be(workers * batchSize);
+        var seen = new bool[workers * batchSize];
+        for (int i = 0; i < seen.Length; i++)
+        {
+            var (success, value) = await queue.TryDequeue();
+            success.Should().BeTrue();
+            seen[value].Should().BeFalse();
+            seen[value] = true;
+        }
+
+        (await queue.Count()).Should().Be(0);
+    }
+
+    [Test]
     public async ValueTask Enqueue_AddsItemToQueue(CancellationToken cancellationToken)
     {
         // Arrange
