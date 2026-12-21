@@ -95,4 +95,15 @@ public class ConcurrentCircularQueueTests
         // Act & Assert
         (await queue.Contains(2)).Should().BeFalse();
     }
+
+    [Test]
+    public async Task Empty_queue_can_be_reused_after_contains()
+    {
+        var queue = new ConcurrentCircularQueue<int>(2);
+        (await queue.Contains(1)).Should().BeFalse();
+        await queue.Enqueue(1);
+        (await queue.Contains(1)).Should().BeTrue();
+        await queue.TryDequeue();
+        (await queue.Contains(1)).Should().BeFalse();
+    }
 }

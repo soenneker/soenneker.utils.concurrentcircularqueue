@@ -65,9 +65,16 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
         if (_locking)
             return _lockedQueue!.Contains(item);
 
-        var comparer = EqualityComparer<T>.Default;
+        if (!_concurrentQueue!.TryPeek(out T? head))
+            return false;
 
-        foreach (T current in _concurrentQueue!)
+        var comparer = EqualityComparer<T>.Default;
+        if (comparer.Equals(head, item))
+            return true;
+
+        // The head may change before enumeration. Search the full snapshot.
+
+        foreach (T current in _concurrentQueue)
         {
             if (comparer.Equals(current, item))
                 return true;
