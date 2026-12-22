@@ -8,6 +8,34 @@ namespace Soenneker.Utils.ConcurrentCircularQueue.Tests;
 public class ConcurrentCircularQueueTests
 {
     [Test]
+    public async Task Single_slot_distinguishes_empty_null_and_the_queue_itself()
+    {
+        var queue = new ConcurrentCircularQueue<object?>(1);
+        (await queue.Contains(null)).Should().BeFalse();
+        await queue.Enqueue(null);
+        (await queue.TryDequeue()).Should().Be((true, (object?)null));
+        await queue.Enqueue(queue);
+        (await queue.Contains(queue)).Should().BeTrue();
+        (await queue.TryDequeue()).result.Should().BeSameAs(queue);
+        (await queue.Count()).Should().Be(0);
+    }
+
+    [Test]
+    public async Task Single_slot_allows_only_one_consumer_to_claim_an_item()
+    {
+        var queue = new ConcurrentCircularQueue<string>(1);
+        await queue.Enqueue("only");
+        int claimed = 0;
+        Parallel.For(0, 64, _ =>
+        {
+            if (queue.TryDequeue().Result.success)
+                Interlocked.Increment(ref claimed);
+        });
+        claimed.Should().Be(1);
+        (await queue.Count()).Should().Be(0);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task Single_slot_overwrites_previous_value(bool locking)

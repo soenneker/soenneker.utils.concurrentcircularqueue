@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Asyncs.Locks;
 using Soenneker.Extensions.ValueTask;
@@ -15,10 +16,13 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
     private readonly ConcurrentQueue<T>? _concurrentQueue;
     private readonly Queue<T>? _lockedQueue;
     private readonly int _maxSize;
-
     private ValueAtomicInt _count;
 
-    private readonly AsyncLock? _asyncLock;
+    // Only unlocked single-reference queues use the slot. Other unlocked
+    // queues use ConcurrentQueue<T>, and locked queues always store an AsyncLock here.
+    private object? _slotOrLock;
+    private static readonly object _nullItem = new();
+    private AsyncLock Gate => (AsyncLock)_slotOrLock!;
 
     public ConcurrentCircularQueue(int maxSize, bool locking = false)
     {
@@ -29,10 +33,10 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
 
         if (locking)
         {
-            _asyncLock = new AsyncLock();
+            _slotOrLock = new AsyncLock();
             _lockedQueue = new Queue<T>(maxSize);
         }
-        else
+        else if (maxSize != 1 || typeof(T).IsValueType)
         {
             _concurrentQueue = new ConcurrentQueue<T>();
         }
@@ -48,7 +52,7 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
 
         // User-defined equality can throw or change the execution context. Keep
         // those comparisons inside the async method, even when the lock is free.
-        if ((typeof(T).IsPrimitive || typeof(T).IsEnum || typeof(T) == typeof(string)) && _asyncLock!.TryLock(out Releaser lease))
+        if ((typeof(T).IsPrimitive || typeof(T).IsEnum || typeof(T) == typeof(string)) && Gate.TryLock(out Releaser lease))
         {
             using (lease)
                 return new ValueTask<bool>(_lockedQueue.Contains(item));
@@ -59,14 +63,20 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
 
     private async ValueTask<bool> ContainsLocked(T item)
     {
-        using (await _asyncLock!.Lock().NoSync())
+        using (await Gate.Lock().NoSync())
             return _lockedQueue!.Contains(item);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool QueueContains(T item)
     {
-        if (!_concurrentQueue!.TryPeek(out T? head))
+        if (_concurrentQueue is null)
+        {
+            object? slot = Volatile.Read(ref _slotOrLock);
+            return slot is not null && EqualityComparer<T>.Default.Equals(Decode(slot), item);
+        }
+
+        if (!_concurrentQueue.TryPeek(out T? head))
             return false;
 
         var comparer = EqualityComparer<T>.Default;
@@ -93,7 +103,13 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
         if (_lockedQueue is not null)
             return EnqueueWithLock(item);
 
-        _concurrentQueue!.Enqueue(item);
+        if (_concurrentQueue is null)
+        {
+            Volatile.Write(ref _slotOrLock, (object?)item ?? _nullItem);
+            return ValueTask.CompletedTask;
+        }
+
+        _concurrentQueue.Enqueue(item);
 
         int newCount = _count.Increment();
 
@@ -106,9 +122,10 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
         return ValueTask.CompletedTask;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ValueTask EnqueueWithLock(T item)
     {
-        if (!_asyncLock!.TryLock(out Releaser lease))
+        if (!Gate.TryLock(out Releaser lease))
             return EnqueueContended(item);
 
         using (lease)
@@ -119,8 +136,7 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
 
     private async ValueTask EnqueueContended(T item)
     {
-        using (await _asyncLock!.Lock()
-                                .NoSync())
+        using (await Gate.Lock().NoSync())
             EnqueueUnderLock(item);
     }
 
@@ -140,16 +156,25 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
         if (_lockedQueue is not null)
             return TryDequeueWithLock();
 
-        bool success = _concurrentQueue!.TryDequeue(out T? result);
+        if (_concurrentQueue is null)
+        {
+            object? slot = Interlocked.Exchange(ref _slotOrLock, null);
+            return new ValueTask<(bool, T?)>((slot is not null, slot is null ? default : Decode(slot)));
+        }
+
+        bool success = _concurrentQueue.TryDequeue(out T? result);
         if (success)
             _count.Decrement();
 
         return new ValueTask<(bool success, T? result)>((success, result));
     }
 
+    private static T? Decode(object slot) => ReferenceEquals(slot, _nullItem) ? default : (T)slot;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ValueTask<(bool success, T? result)> TryDequeueWithLock()
     {
-        if (!_asyncLock!.TryLock(out Releaser lease))
+        if (!Gate.TryLock(out Releaser lease))
             return TryDequeueContended();
 
         using (lease)
@@ -161,8 +186,7 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
 
     private async ValueTask<(bool success, T? result)> TryDequeueContended()
     {
-        using (await _asyncLock!.Lock()
-                                .NoSync())
+        using (await Gate.Lock().NoSync())
         {
             bool success = _lockedQueue!.TryDequeue(out T? result);
             return (success, result);
@@ -172,15 +196,19 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ValueTask<int> Count()
     {
-        if (_lockedQueue is null)
+        if (_concurrentQueue is not null)
             return new ValueTask<int>(_count.Read());
 
-        return CountWithLock();
+        if (_lockedQueue is not null)
+            return CountWithLock();
+
+        return new ValueTask<int>(Volatile.Read(ref _slotOrLock) is null ? 0 : 1);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ValueTask<int> CountWithLock()
     {
-        if (!_asyncLock!.TryLock(out Releaser lease))
+        if (!Gate.TryLock(out Releaser lease))
             return CountContended();
 
         using (lease)
@@ -189,8 +217,7 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
 
     private async ValueTask<int> CountContended()
     {
-        using (await _asyncLock!.Lock()
-                                .NoSync())
+        using (await Gate.Lock().NoSync())
             return _lockedQueue!.Count;
     }
 }
