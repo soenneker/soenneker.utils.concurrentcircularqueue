@@ -46,6 +46,14 @@ public sealed class ConcurrentCircularQueue<T> : IConcurrentCircularQueue<T>
         if (_lockedQueue is null)
             return new ValueTask<bool>(QueueContains(item));
 
+        // User-defined equality can throw or change the execution context. Keep
+        // those comparisons inside the async method, even when the lock is free.
+        if ((typeof(T).IsPrimitive || typeof(T).IsEnum || typeof(T) == typeof(string)) && _asyncLock!.TryLock(out Releaser lease))
+        {
+            using (lease)
+                return new ValueTask<bool>(_lockedQueue.Contains(item));
+        }
+
         return ContainsLocked(item);
     }
 
